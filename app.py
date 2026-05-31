@@ -13,13 +13,6 @@ HEADERS = {
     "Accept-Language": "pt-BR,pt;q=0.9",
 }
 
-MESES = {
-    "01": "Janeiro", "02": "Fevereiro", "03": "Março",
-    "04": "Abril", "05": "Maio", "06": "Junho",
-    "07": "Julho", "08": "Agosto", "09": "Setembro",
-    "10": "Outubro", "11": "Novembro", "12": "Dezembro"
-}
-
 def limpar_cnpj(cnpj):
     return re.sub(r'\D', '', cnpj)
 
@@ -27,26 +20,23 @@ def consultar_pgmei(cnpj):
     cnpj = limpar_cnpj(cnpj)
     session = requests.Session()
 
-    # Passo 1: Acessar a página de identificação
+    # Passo 1: Acessar página inicial e pegar token CSRF
     url_base = "https://www8.receita.fazenda.gov.br/SimplesNacional/Aplicacoes/ATSPO/pgmei.app/Identificacao"
     r = session.get(url_base, headers=HEADERS, timeout=15)
     r.raise_for_status()
-
     soup = BeautifulSoup(r.text, "html.parser")
 
-    # Pegar o token CSRF se existir
     token = None
     token_input = soup.find("input", {"name": "__RequestVerificationToken"})
     if token_input:
         token = token_input.get("value")
 
-    # Passo 2: Enviar o CNPJ
-    url_consulta = "https://www8.receita.fazenda.gov.br/SimplesNacional/Aplicacoes/ATSPO/pgmei.app/Identificacao"
+    # Passo 2: Enviar CNPJ
     payload = {"cnpj": cnpj}
     if token:
         payload["__RequestVerificationToken"] = token
 
-    r2 = session.post(url_consulta, data=payload, headers={
+    r2 = session.post(url_base, data=payload, headers={
         **HEADERS,
         "Referer": url_base,
         "Content-Type": "application/x-www-form-urlencoded"
@@ -54,58 +44,73 @@ def consultar_pgmei(cnpj):
 
     soup2 = BeautifulSoup(r2.text, "html.parser")
 
-    # Extrair nome da empresa
+    # Extrair nome — o PGMEI mostra "CNPJ: XX Nome: NOME DO MEI" no topo
     nome = None
-    nome_elem = soup2.find("span", {"id": "lblNomeEmpresarial"}) or \
-                soup2.find("td", string=re.compile(r"Nome Empresarial", re.I))
-    if nome_elem:
-        nome = nome_elem.get_text(strip=True)
+    
+    # Tenta pelo padrão "Nome: XXXX" que aparece na barra do PGMEI
+    texto_pagina = soup2.get_text()
+    nome_match = re.search(r'Nome:\s*([^\n\r]+)', texto_pagina)
+    if nome_match:
+        nome_raw = nome_match.group(1).strip()
+        # Remove o CNPJ do início se vier junto (ex: "96.487.079 JOAQUIM...")
+        nome = re.sub(r'^[\d\.\-/]+\s*', '', nome_raw).strip()
+
+    # Fallback: busca em elementos específicos
+    if not nome:
+        for tag in soup2.find_all(["td", "span", "div", "p"]):
+            texto = tag.get_text(strip=True)
+            if "Nome:" in texto:
+                nome_match2 = re.search(r'Nome:\s*(.+)', texto)
+                if nome_match2:
+                    nome = re.sub(r'^[\d\.\-/]+\s*', '', nome_match2.group(1)).strip()
+                    break
 
     # Extrair situação cadastral
     situacao = "ATIVA"
-    sit_elem = soup2.find(string=re.compile(r"ATIV|IRREGULAR|CANCEL|SUSPEN", re.I))
-    if sit_elem:
-        situacao = sit_elem.strip().upper()
+    sit_match = re.search(r'(ATIV[A-Z]*|IRREGULAR|CANCELAD[A-O]|SUSPENS[A-O]|BAIXAD[A-O])', texto_pagina, re.I)
+    if sit_match:
+        situacao = sit_match.group(1).upper()
 
-    # Passo 3: Consultar competências (DAS)
-    url_das = "https://www8.receita.fazenda.gov.br/SimplesNacional/Aplicacoes/ATSPO/pgmei.app/Emissao"
-    r3 = session.get(url_das, headers=HEADERS, timeout=15)
+    # Passo 3: Buscar competências/DAS
+    url_extrato = "https://www8.receita.fazenda.gov.br/SimplesNacional/Aplicacoes/ATSPO/pgmei.app/ConsultaExtrato"
+    r3 = session.get(url_extrato, headers={**HEADERS, "Referer": r2.url}, timeout=15)
     soup3 = BeautifulSoup(r3.text, "html.parser")
 
     competencias = []
-    tabela = soup3.find("table", {"id": re.compile(r"grid|das|competencia", re.I)})
-    if tabela:
-        linhas = tabela.find_all("tr")[1:]  # pula o header
-        for linha in linhas:
+    
+    # Buscar tabela de competências
+    tabelas = soup3.find_all("table")
+    for tabela in tabelas:
+        linhas = tabela.find_all("tr")
+        for linha in linhas[1:]:  # pula header
             cols = linha.find_all("td")
             if len(cols) >= 2:
-                periodo_text = cols[0].get_text(strip=True)
-                status_text = cols[-1].get_text(strip=True).upper()
+                texto_linha = ' '.join(c.get_text(strip=True) for c in cols)
+                
+                # Buscar período no formato MM/AAAA
+                periodo_match = re.search(r'(\d{2})/(\d{4})', texto_linha)
+                if not periodo_match:
+                    continue
+                    
+                mes, ano = periodo_match.groups()
+                periodo = f"{ano}{mes}"
 
-                # Normalizar período para YYYYMM
-                periodo_match = re.search(r'(\d{2})/(\d{4})', periodo_text)
-                if periodo_match:
-                    mes, ano = periodo_match.groups()
-                    periodo = f"{ano}{mes}"
-                else:
-                    periodo = periodo_text
-
-                # Normalizar status
-                if any(p in status_text for p in ["PAGO", "QUITADO", "ARRECADADO"]):
+                # Status
+                if re.search(r'PAGO|QUITADO|ARRECADADO', texto_linha, re.I):
                     status = "PAGO"
                 else:
                     status = "PENDENTE"
 
-                # Extrair valor
-                valor = None
-                valor_match = re.search(r'R\$\s*([\d.,]+)', ' '.join(c.get_text() for c in cols))
+                # Valor
+                valor = 77.20
+                valor_match = re.search(r'R\$\s*([\d]+[.,][\d]{2})', texto_linha)
                 if valor_match:
                     valor = float(valor_match.group(1).replace('.', '').replace(',', '.'))
 
                 competencias.append({
                     "periodo": periodo,
                     "situacao": status,
-                    "valor": valor or 77.20
+                    "valor": valor
                 })
 
     return {
